@@ -21,15 +21,62 @@ import customtkinter as ctk
 from PIL import Image
 from ultralytics import YOLO
 
-# Use TCP for more reliable RTSP streaming over LAN/Wi-Fi.
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+# Use TCP + short timeouts so stalled RTSP packets don't hang FFmpeg forever.
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000",
+)
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 
+class LatestFrameGrabber:
+    """Dedicated reader thread that continuously discards stale RTSP/webcam frames."""
+
+    def __init__(self, source: int | str, backend: int) -> None:
+        self.cap = cv2.VideoCapture(source, backend)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self._lock = threading.Lock()
+        self._frame = None
+        self._ok = False
+        self._running = self.cap.isOpened()
+        self._thread: Optional[threading.Thread] = None
+
+        if self._running:
+            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._thread.start()
+
+    def is_opened(self) -> bool:
+        return self._running
+
+    def _reader_loop(self) -> None:
+        while self._running:
+            ok, frame = self.cap.read()
+            with self._lock:
+                self._ok = ok
+                if ok and frame is not None:
+                    self._frame = frame
+            if not ok:
+                time.sleep(0.05)
+
+    def read(self):
+        with self._lock:
+            if not self._ok or self._frame is None:
+                return False, None
+            return True, self._frame.copy()
+
+    def release(self) -> None:
+        self._running = False
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self.cap.release()
+
+
 class DetectionApp(ctk.CTk):
     """Modern desktop GUI for local RTSP YOLO object detection and logging."""
+
+    MAX_LOG_LINES = 300
 
     def __init__(self) -> None:
         super().__init__()
@@ -40,10 +87,13 @@ class DetectionApp(ctk.CTk):
         # Runtime state
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
-        self._frame_queue: queue.Queue = queue.Queue(maxsize=2)
-        self._log_queue: queue.Queue = queue.Queue(maxsize=200)
-        self._status_queue: queue.Queue = queue.Queue(maxsize=20)
+        self._frame_queue: queue.Queue[Image.Image] = queue.Queue(maxsize=1)
+        self._log_queue: queue.Queue[str] = queue.Queue(maxsize=200)
+        self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=20)
         self._current_ctk_image: Optional[ctk.CTkImage] = None
+
+        # Cache loaded models so switching Start/Stop doesn't reload weights
+        self._model_cache: Dict[str, YOLO] = {}
 
         self.logs_dir = Path("logs")
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -61,7 +111,6 @@ class DetectionApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Left control sidebar
         sidebar = ctk.CTkFrame(self, width=290, corner_radius=0)
         sidebar.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=0)
         sidebar.grid_propagate(False)
@@ -79,7 +128,6 @@ class DetectionApp(ctk.CTk):
             text_color="gray70",
         ).pack(anchor="w", padx=18, pady=(0, 18))
 
-        # RTSP URL
         ctk.CTkLabel(sidebar, text="RTSP URL (or 0 for webcam):").pack(anchor="w", padx=18)
         self.rtsp_entry = ctk.CTkEntry(
             sidebar,
@@ -88,7 +136,6 @@ class DetectionApp(ctk.CTk):
         self.rtsp_entry.pack(fill="x", padx=18, pady=(4, 12))
         self.rtsp_entry.insert(0, "0")
 
-        # Model selection
         ctk.CTkLabel(sidebar, text="YOLO Model:").pack(anchor="w", padx=18)
         self.model_menu = ctk.CTkOptionMenu(
             sidebar,
@@ -96,7 +143,6 @@ class DetectionApp(ctk.CTk):
         )
         self.model_menu.pack(fill="x", padx=18, pady=(4, 12))
 
-        # Target classes
         ctk.CTkLabel(sidebar, text="Target Classes (comma-separated or 'all'):").pack(
             anchor="w", padx=18
         )
@@ -104,7 +150,6 @@ class DetectionApp(ctk.CTk):
         self.classes_entry.pack(fill="x", padx=18, pady=(4, 12))
         self.classes_entry.insert(0, "person, car")
 
-        # Confidence threshold
         self.conf_label = ctk.CTkLabel(sidebar, text="Confidence Threshold: 0.45")
         self.conf_label.pack(anchor="w", padx=18)
         self.conf_slider = ctk.CTkSlider(
@@ -117,7 +162,6 @@ class DetectionApp(ctk.CTk):
         self.conf_slider.set(0.45)
         self.conf_slider.pack(fill="x", padx=18, pady=(4, 18))
 
-        # Buttons
         self.start_btn = ctk.CTkButton(
             sidebar,
             text="Start Detection",
@@ -147,7 +191,6 @@ class DetectionApp(ctk.CTk):
         )
         self.open_logs_btn.pack(fill="x", padx=18, pady=(4, 16))
 
-        # Status badge
         self.status_label = ctk.CTkLabel(
             sidebar,
             text="Status: Idle",
@@ -168,7 +211,6 @@ class DetectionApp(ctk.CTk):
         )
         self.csv_label.pack(anchor="w", padx=18, pady=(6, 0))
 
-        # Right pane: video preview + live detection log
         right_pane = ctk.CTkFrame(self, fg_color="transparent")
         right_pane.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=12)
         right_pane.grid_rowconfigure(0, weight=3)
@@ -236,7 +278,6 @@ class DetectionApp(ctk.CTk):
 
     def _stop_stream(self) -> None:
         self._stop_event.set()
-        self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self._set_status("Status: Stopping...", "#FBBF24")
 
@@ -271,6 +312,18 @@ class DetectionApp(ctk.CTk):
                 selected.append(name_to_id[token.lower()])
         return sorted(set(selected)) if selected else None
 
+    def _put_latest_frame(self, pil_img: Image.Image) -> None:
+        """Drop any unrendered frame and insert the newest one safely."""
+        while True:
+            try:
+                self._frame_queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._frame_queue.put_nowait(pil_img)
+        except queue.Full:
+            pass
+
     def _detection_worker(
         self,
         source_raw: str,
@@ -280,7 +333,9 @@ class DetectionApp(ctk.CTk):
         csv_path: Path,
     ) -> None:
         try:
-            model = YOLO(model_name)
+            if model_name not in self._model_cache:
+                self._model_cache[model_name] = YOLO(model_name)
+            model = self._model_cache[model_name]
         except Exception as exc:
             self._push_status(f"Status: Model error: {exc}", "#F87171")
             self._stop_event.set()
@@ -291,27 +346,33 @@ class DetectionApp(ctk.CTk):
         backend = cv2.CAP_ANY if isinstance(source, int) else cv2.CAP_FFMPEG
 
         self._push_status(f"Status: Connecting to {source_raw}...", "#60A5FA")
-        cap = cv2.VideoCapture(source, backend)
-        if not cap.isOpened():
+        grabber = LatestFrameGrabber(source, backend)
+        if not grabber.is_opened():
             self._push_status("Status: Failed to open camera/RTSP stream", "#F87171")
             self._stop_event.set()
             return
 
         self._push_status("Status: Running live detection", "#34D399")
         last_ui_log: Dict[str, float] = {}
+        consecutive_failures = 0
 
-        with csv_path.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["timestamp_utc", "class_name", "confidence", "x1", "y1", "x2", "y2"])
-            f.flush()
-            last_flush = time.monotonic()
+        try:
+            with csv_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["timestamp_utc", "class_name", "confidence", "x1", "y1", "x2", "y2"])
+                f.flush()
+                last_flush = time.monotonic()
 
-            try:
                 while not self._stop_event.is_set():
-                    ok, frame = cap.read()
+                    ok, frame = grabber.read()
                     if not ok or frame is None:
-                        self._push_status("Status: Stream interrupted", "#F87171")
-                        break
+                        consecutive_failures += 1
+                        if consecutive_failures > 60:
+                            self._push_status("Status: Stream interrupted", "#F87171")
+                            break
+                        time.sleep(0.02)
+                        continue
+                    consecutive_failures = 0
 
                     results = model.predict(
                         source=frame,
@@ -332,7 +393,6 @@ class DetectionApp(ctk.CTk):
                             cls_name = model.names.get(cls_id, str(cls_id))
                             writer.writerow([ts_utc, cls_name, f"{conf:.4f}", x1, y1, x2, y2])
 
-                            # Rate-limit GUI log lines per class so the textbox stays readable.
                             if (now_mono - last_ui_log.get(cls_name, 0.0)) >= 1.5:
                                 last_ui_log[cls_name] = now_mono
                                 self._push_log(f"[{ts_utc}] {cls_name} ({conf:.2f}) [{x1},{y1},{x2},{y2}]")
@@ -342,26 +402,26 @@ class DetectionApp(ctk.CTk):
                         last_flush = now_mono
 
                     rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
-                    pil_img = Image.fromarray(rgb)
-                    if not self._frame_queue.full():
-                        self._frame_queue.put_nowait(pil_img)
-            finally:
-                f.flush()
-                cap.release()
-
-        self._push_status("Status: Idle", "#9CA3AF")
+                    self._put_latest_frame(Image.fromarray(rgb))
+        finally:
+            grabber.release()
+            self._push_status("Status: Idle", "#9CA3AF")
 
     # ------------------------------------------------------------------
     # Thread-Safe UI Helpers
     # ------------------------------------------------------------------
 
     def _push_log(self, msg: str) -> None:
-        if not self._log_queue.full():
+        try:
             self._log_queue.put_nowait(msg)
+        except queue.Full:
+            pass
 
     def _push_status(self, text: str, color: str) -> None:
-        if not self._status_queue.full():
+        try:
             self._status_queue.put_nowait((text, color))
+        except queue.Full:
+            pass
 
     def _set_status(self, text: str, color: str) -> None:
         self.status_label.configure(text=text, text_color=color)
@@ -369,26 +429,46 @@ class DetectionApp(ctk.CTk):
     def _append_log(self, msg: str) -> None:
         self.log_box.configure(state="normal")
         self.log_box.insert("end", msg + "\n")
+
+        # Keep textbox bounded so long sessions don't slow down the UI.
+        line_count = int(self.log_box.index("end-1c").split(".")[0])
+        if line_count > self.MAX_LOG_LINES:
+            self.log_box.delete("1.0", f"{line_count - self.MAX_LOG_LINES}.0")
+
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
     def _poll_queues(self) -> None:
         # Update status
-        while not self._status_queue.empty():
-            text, color = self._status_queue.get_nowait()
+        while True:
+            try:
+                text, color = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
             self._set_status(text, color)
-            if text in ("Status: Idle", "Status: Failed to open camera/RTSP stream", "Status: Stream interrupted"):
+            if text in (
+                "Status: Idle",
+                "Status: Failed to open camera/RTSP stream",
+                "Status: Stream interrupted",
+            ):
                 self.start_btn.configure(state="normal")
                 self.stop_btn.configure(state="disabled")
 
         # Update detection log
-        while not self._log_queue.empty():
-            self._append_log(self._log_queue.get_nowait())
+        while True:
+            try:
+                msg = self._log_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._append_log(msg)
 
         # Update video frame (keep aspect ratio)
         latest_img: Optional[Image.Image] = None
-        while not self._frame_queue.empty():
-            latest_img = self._frame_queue.get_nowait()
+        while True:
+            try:
+                latest_img = self._frame_queue.get_nowait()
+            except queue.Empty:
+                break
 
         if latest_img is not None:
             w = max(320, self.video_frame.winfo_width() - 16)
@@ -405,6 +485,8 @@ class DetectionApp(ctk.CTk):
 
     def _on_close(self) -> None:
         self._stop_event.set()
+        if self._worker and self._worker.is_alive():
+            self._worker.join(timeout=1.5)
         self.destroy()
 
 
